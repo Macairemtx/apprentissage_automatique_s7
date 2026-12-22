@@ -1,22 +1,49 @@
-"""Fonctions communes au notebook et à pipeline.py (sujet 07 — transaction client).
+"""Fonctions communes aux trois notebooks (1_mesure, 2_modeles, 3_interpretation) et à
+pipeline.py (sujet 07 — transaction client).
 
 Tout ce qui apprend quelque chose de la cible (sélection de variables, binning, modèle)
 est appris DANS un pli d'entraînement, jamais sur la ligne évaluée : pas de fuite.
 """
 from __future__ import annotations
 
+import json
+import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.pipeline import make_pipeline
 
 CIBLE = "target"
 ID = "ID_code"
 GRAINE = 42
+
+# --------------------------------------------------------------------------- #
+# Configuration commune aux trois notebooks — le seul endroit à changer        #
+# --------------------------------------------------------------------------- #
+RACINE = Path(__file__).resolve().parent
+DONNEES = RACINE / "donnees"
+SORTIES = RACINE / "sorties"
+
+PART_TEST = 0.20      # test interne, mis de côté et touché UNE fois (notebook 3)
+N_PLIS = 5            # validation croisée stratifiée sur le reste
+COUT_FP = 2.0         # € : une sollicitation inutile (contact, remise, lassitude du client)
+COUT_FN = 20.0        # € : une transaction manquée (marge perdue)
+N_BINS = 64           # finesse par défaut du Bayes naïf par quantiles
+
+
+def chemin_train() -> Path:
+    """train.csv complet ; sinon train_extrait.csv ; la variable d'environnement
+    SANTANDER_TRAIN permet d'essayer vite sur un petit fichier."""
+    if os.environ.get("SANTANDER_TRAIN"):
+        return Path(os.environ["SANTANDER_TRAIN"])
+    complet = DONNEES / "train.csv"
+    return complet if complet.exists() else DONNEES / "train_extrait.csv"
 
 
 # --------------------------------------------------------------------------- #
@@ -31,6 +58,68 @@ def charger(chemin: str) -> pd.DataFrame:
 
 def colonnes_var(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith("var_")]
+
+
+@dataclass
+class Projet:
+    """Données et découpage partagés : les trois notebooks obtiennent EXACTEMENT le même
+    test interne, parce que le découpage est fait ici, avec la même graine."""
+    fichier: Path
+    train: pd.DataFrame
+    decider: pd.DataFrame
+    vars: list
+    X: np.ndarray
+    y: np.ndarray
+    i_dev: np.ndarray
+    i_test: np.ndarray
+
+    @property
+    def Xd(self): return self.X[self.i_dev]
+    @property
+    def yd(self): return self.y[self.i_dev]
+    @property
+    def Xt(self): return self.X[self.i_test]
+    @property
+    def yt(self): return self.y[self.i_test]
+
+
+def preparer() -> Projet:
+    """Charge train + a_decider, contrôle leur cohérence, sépare développement / test interne."""
+    fichier = chemin_train()
+    train, decider = charger(fichier), charger(DONNEES / "a_decider.csv")
+    vars_ = colonnes_var(train)
+    assert list(decider.columns) == [c for c in train.columns if c != CIBLE], "colonnes différentes"
+    assert not set(train[ID]) & set(decider[ID]), "un client est dans les deux fichiers"
+    X = train[vars_].to_numpy(np.float32)
+    y = train[CIBLE].to_numpy(int)
+    i_dev, i_test = train_test_split(np.arange(len(y)), test_size=PART_TEST, stratify=y,
+                                     random_state=GRAINE)
+    SORTIES.mkdir(exist_ok=True)
+    return Projet(fichier, train, decider, vars_, X, y, i_dev, i_test)
+
+
+# --------------------------------------------------------------------------- #
+# Passage de relais entre notebooks : petits fichiers dans sorties/            #
+# --------------------------------------------------------------------------- #
+_PRODUCTEUR = {"1_mesure": "1_mesure.ipynb", "2_modeles": "2_modeles.ipynb"}
+
+
+def ecrire_etape(nom: str, valeurs: dict) -> Path:
+    chemin = SORTIES / f"etape{nom}.json"
+    SORTIES.mkdir(exist_ok=True)
+    chemin.write_text(json.dumps(valeurs, indent=2, ensure_ascii=False), encoding="utf-8")
+    return chemin
+
+
+def lire_etape(nom: str) -> dict:
+    chemin = SORTIES / f"etape{nom}.json"
+    if not chemin.exists():
+        raise FileNotFoundError(f"{chemin.name} absent : exécutez d'abord {_PRODUCTEUR.get(nom, nom)}")
+    valeurs = json.loads(chemin.read_text(encoding="utf-8"))
+    if valeurs.get("fichier") != str(chemin_train()):
+        print(f"attention : {chemin.name} a été produit sur {valeurs.get('fichier')}, "
+              f"ce notebook lit {chemin_train()}")
+    return valeurs
 
 
 # --------------------------------------------------------------------------- #
@@ -141,6 +230,11 @@ class SelectionAUC(BaseEstimator):
         return np.asarray(X)[:, self.garde_]
 
 
+def fabrique(k: int, n_bins: int = N_BINS):
+    """Le modèle retenu : k variables choisies sur l'AUC seule, puis Bayes naïf par quantiles."""
+    return make_pipeline(SelectionAUC(k), BayesNaifQuantiles(n_bins=n_bins))
+
+
 # --------------------------------------------------------------------------- #
 # Protocole d'essai                                                            #
 # --------------------------------------------------------------------------- #
@@ -157,6 +251,12 @@ class Journal:
 
     def tableau(self) -> pd.DataFrame:
         return pd.DataFrame(self.lignes)
+
+    def sauver(self, nom: str) -> Path:
+        """Chaque notebook écrit sa part du tableau ; le notebook 3 les rassemble."""
+        chemin = SORTIES / f"journal_{nom}.csv"
+        self.tableau().to_csv(chemin, index=False)
+        return chemin
 
 
 def score_cv(fabrique, X, y, n_plis=5, graine=GRAINE, retour_oof=False):

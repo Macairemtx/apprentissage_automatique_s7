@@ -14,19 +14,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
-from sklearn.pipeline import make_pipeline
 
 import santander as S
 
-# --- configuration retenue (issue du notebook) ---------------------------------
-N_BINS = 64
-K_VARIABLES = 200
-COUT_FP, COUT_FN = 2.0, 20.0
-N_PLIS = 5
+# --- configuration retenue : celle du notebook 2 (sorties/etape2_modeles.json) ---
+COUT_FP, COUT_FN, N_PLIS = S.COUT_FP, S.COUT_FN, S.N_PLIS
+try:
+    _choix = S.lire_etape("2_modeles")
+    K_VARIABLES, N_BINS = _choix["k"], _choix["n_bins"]
+except FileNotFoundError:
+    K_VARIABLES, N_BINS = 100, S.N_BINS
+    print(f"etape2_modeles.json absent : valeurs par défaut k={K_VARIABLES}, {N_BINS} tranches")
 
 
 def fabrique():
-    return make_pipeline(S.SelectionAUC(K_VARIABLES), S.BayesNaifQuantiles(n_bins=N_BINS))
+    return S.fabrique(K_VARIABLES, N_BINS)
 
 
 def main():
